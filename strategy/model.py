@@ -1,0 +1,120 @@
+"""避險最佳化：決定每個 (部位, 銀行) 要新增多少遠期。限制式參數全部讀自 Risk 的 policy_package。"""
+from decimal import Decimal, ROUND_HALF_EVEN
+from itertools import product
+from math import ceil
+
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+
+MARGIN = 1e-6  # Risk 比較時不給容差，所以求解時把每條限制往內縮一點
+
+
+def solve(report, market, existing, package, fee_per_leg="500.0000"):
+    """回傳 (solve_status, 新增 legs)。成本 = 手續費 + 遠期相對即期的價差。"""
+    lim = {k: float(v) for k, v in package["limits"].items() if k != "spot_shocks"}
+    shocks = [float(s) for s in package["limits"]["spot_shocks"]]
+    banks = package["proposal_contract"]["allowed_counterparties"]
+    fee = float(fee_per_leg)
+    quotes = {q["currency"]: q for q in market["quotes"]}
+    spot = {c: float(q["spot_twd"]) for c, q in quotes.items()}
+    rows = [r for r in report["exposures"] if Decimal(r["net_exposure"]) != 0]
+    if not rows:
+        return "NO_ACTION", []
+
+    D = {}
+    for r in rows:
+        c = r["currency"]
+        D[c] = D.get(c, 0) + abs(float(r["net_exposure"])) * spot[c]
+    D0 = sum(D.values())
+    currencies = sorted(D)
+
+    # 候選合約；單筆有 30% D0 上限，大部位要能在同一銀行拆多筆
+    legs = []
+    for r in rows:
+        c = r["currency"]
+        key = f'{r["entity_id"]}|{r["period"]}|{c}'
+        rate = next(f["rate_twd"] for f in quotes[c]["forward_rates"] if f["period"] == r["period"])
+        room = lim["max_hedge_ratio"] * abs(float(r["net_exposure"]))
+        size = lim["max_single_contract_ratio"] * D0 / spot[c]
+        buy = float(r["net_exposure"]) < 0
+        for bank in banks:
+            for _ in range(max(1, ceil(room / size))):
+                legs.append(dict(key=key, c=c, period=r["period"], bank=bank, rate=rate,
+                                 sign=1 if buy else -1, max=min(room, size) * (1 - MARGIN)))
+
+    n = len(legs)  # 變數 = [本金 x (n 個), 是否開單 y (n 個)]
+    rowsA, lo, hi = [], [], []
+
+    def add(x=None, y=None, low=-np.inf, high=np.inf):
+        rowsA.append(np.r_[x if x is not None else np.zeros(n), y if y is not None else np.zeros(n)])
+        lo.append(low)
+        hi.append(high)
+
+    def mask(test):
+        return np.array([1.0 if test(leg) else 0.0 for leg in legs])
+
+    S = np.array([spot[g["c"]] for g in legs])
+    fees_y = np.full(n, fee)
+    old_fee = sum(float(h["fee_twd"]) for h in existing)
+    old_by = lambda f: sum(float(h["notional"]) * spot[h["currency"]] for h in existing if f(h))
+
+    for i, g in enumerate(legs):  # x > 0 才需要 y = 1
+        e = np.eye(n)[i]
+        add(e, -g["max"] * e, high=0)
+
+    for r in rows:  # 單一部位避險上限
+        key = f'{r["entity_id"]}|{r["period"]}|{r["currency"]}'
+        old = sum(float(h["notional"]) for h in existing if h["exposure_key"] == key)
+        cap = lim["max_hedge_ratio"] * abs(float(r["net_exposure"]))
+        add(mask(lambda g: g["key"] == key), high=cap * (1 - MARGIN) - old)
+
+    residual_floor = {}  # 各幣別與整體剩餘曝險
+    for c in currencies:
+        rho = lim["base_currency_residual"] - lim["concentration_penalty"] * D[c] / D0
+        need = D[c] - rho * D[c] - old_by(lambda h: h["currency"] == c)
+        residual_floor[c] = need
+        add(mask(lambda g: g["c"] == c) * S, low=need + MARGIN * D0)
+    need_total = D0 * (1 - lim["max_total_residual_ratio"]) - old_by(lambda h: True)
+    add(S, low=need_total + MARGIN * D0)
+
+    share = lim["max_counterparty_share"]  # 銀行集中度
+    for bank in {*banks, *(h["counterparty_id"] for h in existing)}:
+        add((mask(lambda g: g["bank"] == bank) - share) * S,
+            high=share * old_by(lambda h: True) - old_by(lambda h: h["counterparty_id"] == bank) - MARGIN * D0)
+
+    add(y=fees_y, high=lim["max_fee_ratio"] * D0 - old_fee)
+
+    # 壓力情境
+    for combo in product(shocks, repeat=len(currencies)):
+        q = dict(zip(currencies, combo))
+        unit = np.array([g["sign"] * (spot[g["c"]] * (1 + q[g["c"]]) - float(g["rate"])) for g in legs])
+        old_pnl = sum((1 if h["direction"] == "BUY_FOREIGN" else -1) * float(h["notional"])
+                      * (spot[h["currency"]] * (1 + q[h["currency"]]) - float(h["forward_rate_twd"]))
+                      for h in existing)
+        under = sum(float(r["net_exposure"]) * spot[r["currency"]] * q[r["currency"]] for r in rows)
+        add(unit, -fees_y, low=-lim["max_stress_loss_ratio"] * D0 * (1 - MARGIN) - under - old_pnl + old_fee)
+        add(-unit, fees_y, high=lim["max_derivative_loss_ratio"] * D0 * (1 - MARGIN) + old_pnl - old_fee)
+        for i in range(n):  # 單筆合約損失
+            e = np.eye(n)[i]
+            add(-unit[i] * e, fee * e, high=lim["max_contract_loss_ratio"] * D0 * (1 - MARGIN))
+
+    unit_cost = np.array([g["sign"] * (float(g["rate"]) - spot[g["c"]]) for g in legs])
+    res = milp(c=np.r_[unit_cost, fees_y], constraints=LinearConstraint(np.array(rowsA), lo, hi),
+               integrality=np.r_[np.zeros(n), np.ones(n)],
+               bounds=Bounds(0, np.r_[[g["max"] for g in legs], np.ones(n)]),
+               options={"time_limit": 60})
+    if res.status == 2:
+        return "INFEASIBLE", []
+    if res.x is None:
+        raise RuntimeError("求解器未找到解：" + res.message)
+
+    out = []
+    for i, (g, x) in enumerate(zip(legs, res.x[:n])):
+        notional = Decimal(str(x)).quantize(Decimal("0.0001"), ROUND_HALF_EVEN)
+        if res.x[n + i] > 0.5 and notional > 0:
+            out.append({"trade_id": f"OPT-{len(out) + 1:03d}", "exposure_key": g["key"],
+                        "product": "deliverable_forward", "currency": g["c"], "period": g["period"],
+                        "direction": "BUY_FOREIGN" if g["sign"] == 1 else "SELL_FOREIGN",
+                        "notional": str(notional), "forward_rate_twd": g["rate"],
+                        "fee_twd": fee_per_leg, "counterparty_id": g["bank"]})
+    return ("OPTIMAL" if res.status == 0 else "FEASIBLE"), out
