@@ -13,6 +13,10 @@
 
     python -m strategy --policy policy.json --input input.json --output request.json
 
+## MCP
+`python mcp_server.py` 以 stdio 提供工具 `solve_hedge`（參數：policy_package、data、case_id、version）。
+測試：`python tests/test_mcp.py`
+
 ## 模型
 - 變數：每個 (部位, 銀行) 的新增遠期本金，以及是否開單
 - 目標：最小化手續費＋遠期相對即期的價差（有利價差會使避險量往上限靠）

@@ -1,2 +1,3 @@
 scipy>=1.11
 numpy
+mcp>=2.3,<3
