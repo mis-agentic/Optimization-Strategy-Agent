@@ -15,13 +15,13 @@ def context_hash(request):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def build_request(package, data, case_id, version=1, fee="500.0000"):
+def build_request(package, data, case_id, version=1):
     report = data["erp_context"]["report"]
     if report["status"] != "COMPLETED" or report["validation_status"] != "PASSED":
         raise ValueError("ERP 報表未通過驗證，停止求解")
     if data["inventory"]["completeness"] != "CONFIRMED_COMPLETE":
         raise ValueError("避險庫存未確認完整，停止求解")
-    status, legs = solve(report, data["market"], data["inventory"]["existing_hedges"], package, fee)
+    status, legs = solve(report, data["market"], data["inventory"]["existing_hedges"], package)
     request = {
         "contract_version": "3.0", "case_id": case_id,
         **{k: package[k] for k in ("policy_bundle_id", "policy_hash", "company_profile_hash")},
@@ -41,10 +41,9 @@ def main():
     p.add_argument("--input", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--case-id", default=None)
-    p.add_argument("--fee", default="500.0000", help="每筆手續費 TWD（來源尚未確定，暫用 demo 值）")
     a = p.parse_args()
     load = lambda f: json.loads(Path(f).read_text(encoding="utf-8"))
-    request = build_request(load(a.policy), load(a.input), a.case_id or "OPT-" + uuid4().hex[:12], fee=a.fee)
+    request = build_request(load(a.policy), load(a.input), a.case_id or "OPT-" + uuid4().hex[:12])
     Path(a.output).parent.mkdir(parents=True, exist_ok=True)
     Path(a.output).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
     print(request["proposal"]["solve_status"], len(request["proposal"]["legs"]), "legs ->", a.output)

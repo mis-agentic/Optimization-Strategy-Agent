@@ -9,12 +9,14 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 MARGIN = 1e-6  # Risk 比較時不給容差，所以求解時把每條限制往內縮一點
 
 
-def solve(report, market, existing, package, fee_per_leg="500.0000"):
+def solve(report, market, existing, package):
     """回傳 (solve_status, 新增 legs)。成本 = 手續費 + 遠期相對即期的價差。"""
     lim = {k: float(v) for k, v in package["limits"].items() if k != "spot_shocks"}
     shocks = [float(s) for s in package["limits"]["spot_shocks"]]
     banks = package["proposal_contract"]["allowed_counterparties"]
-    fee = float(fee_per_leg)
+    # 手續費一律照 Risk 發布的費率表，不能自己填
+    schedule = package["proposal_contract"]["fee_schedule"]["entries"]
+    fee_of = {e["counterparty_id"]: e["fee_twd"] for e in schedule if e["product"] == "deliverable_forward"}
     quotes = {q["currency"]: q for q in market["quotes"]}
     spot = {c: float(q["spot_twd"]) for c, q in quotes.items()}
     rows = [r for r in report["exposures"] if Decimal(r["net_exposure"]) != 0]
@@ -28,7 +30,7 @@ def solve(report, market, existing, package, fee_per_leg="500.0000"):
     D0 = sum(D.values())
     currencies = sorted(D)
 
-    # 候選合約；單筆有 30% D0 上限，大部位要能在同一銀行拆多筆
+    # 候選合約：30% D0 上限是「同部位＋同銀行」合計，拆單沒有用，每組最多一筆
     legs = []
     for r in rows:
         c = r["currency"]
@@ -38,9 +40,11 @@ def solve(report, market, existing, package, fee_per_leg="500.0000"):
         size = lim["max_single_contract_ratio"] * D0 / spot[c]
         buy = float(r["net_exposure"]) < 0
         for bank in banks:
-            for _ in range(max(1, ceil(room / size))):
-                legs.append(dict(key=key, c=c, period=r["period"], bank=bank, rate=rate,
-                                 sign=1 if buy else -1, max=min(room, size) * (1 - MARGIN)))
+            used = sum(float(h["notional"]) for h in existing
+                       if h["exposure_key"] == key and h["counterparty_id"] == bank)
+            top = max(0.0, min(room, size - used)) * (1 - MARGIN)
+            legs.append(dict(key=key, c=c, period=r["period"], bank=bank, rate=rate,
+                             sign=1 if buy else -1, max=top))
 
     n = len(legs)  # 變數 = [本金 x (n 個), 是否開單 y (n 個)]
     rowsA, lo, hi = [], [], []
@@ -54,7 +58,7 @@ def solve(report, market, existing, package, fee_per_leg="500.0000"):
         return np.array([1.0 if test(leg) else 0.0 for leg in legs])
 
     S = np.array([spot[g["c"]] for g in legs])
-    fees_y = np.full(n, fee)
+    fees_y = np.array([float(fee_of[g["bank"]]) for g in legs])
     old_fee = sum(float(h["fee_twd"]) for h in existing)
     old_by = lambda f: sum(float(h["notional"]) * spot[h["currency"]] for h in existing if f(h))
 
@@ -96,7 +100,7 @@ def solve(report, market, existing, package, fee_per_leg="500.0000"):
         add(-unit, fees_y, high=lim["max_derivative_loss_ratio"] * D0 * (1 - MARGIN) + old_pnl - old_fee)
         for i in range(n):  # 單筆合約損失
             e = np.eye(n)[i]
-            add(-unit[i] * e, fee * e, high=lim["max_contract_loss_ratio"] * D0 * (1 - MARGIN))
+            add(-unit[i] * e, fees_y * e, high=lim["max_contract_loss_ratio"] * D0 * (1 - MARGIN))
 
     unit_cost = np.array([g["sign"] * (float(g["rate"]) - spot[g["c"]]) for g in legs])
     res = milp(c=np.r_[unit_cost, fees_y], constraints=LinearConstraint(np.array(rowsA), lo, hi),
@@ -116,5 +120,5 @@ def solve(report, market, existing, package, fee_per_leg="500.0000"):
                         "product": "deliverable_forward", "currency": g["c"], "period": g["period"],
                         "direction": "BUY_FOREIGN" if g["sign"] == 1 else "SELL_FOREIGN",
                         "notional": str(notional), "forward_rate_twd": g["rate"],
-                        "fee_twd": fee_per_leg, "counterparty_id": g["bank"]})
+                        "fee_twd": fee_of[g["bank"]], "counterparty_id": g["bank"]})
     return ("OPTIMAL" if res.status == 0 else "FEASIBLE"), out
