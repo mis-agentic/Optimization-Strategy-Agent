@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,13 +23,18 @@ def build_request(package, data, case_id, version=1):
     if data["inventory"]["completeness"] != "CONFIRMED_COMPLETE":
         raise ValueError("避險庫存未確認完整，停止求解")
     status, legs = solve(report, data["market"], data["inventory"]["existing_hedges"], package)
+    conflicts = {}
+    if status == "INFEASIBLE":
+        _, conflicts = solve(report, data["market"], data["inventory"]["existing_hedges"], package, diagnose=True)
+        for rule, amount in sorted(conflicts.items()):
+            print(f"衝突限制 {rule}：約超出 {amount:,} TWD", file=sys.stderr)
     request = {
         "contract_version": "3.0", "case_id": case_id,
         **{k: package[k] for k in ("policy_bundle_id", "policy_hash", "company_profile_hash")},
         **{k: data[k] for k in ("erp_context", "market", "inventory")},
         "proposal": {"proposal_id": f"opt-{case_id}", "version": version, "solve_status": status,
                      "market_snapshot_id": data["market"]["snapshot_id"], "legs": legs,
-                     "conflict_rule_ids": []},
+                     "conflict_rule_ids": sorted(conflicts)},
         "governance_evidence": package["company_profile"]["governance_evidence"],
     }
     request["context_hash"] = context_hash(request)

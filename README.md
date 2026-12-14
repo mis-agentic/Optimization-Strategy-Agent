@@ -18,7 +18,9 @@
 - 目標：最小化手續費＋遠期相對即期的價差（有利價差會使避險量往上限靠）
 - 限制：Risk 的 8 項內規，參數與手續費率讀自 policy_package
 
+## 無解時
+回傳 INFEASIBLE，並在 `conflict_rule_ids` 填入衝突的規則（以總超標量最小的放寬方式判斷，僅供診斷）。
+
 ## 尚未完成
 - 被 REJECT 後的自動修正與升版
 - 串接真實 ERP／外匯代理，以及 HTTP API
-- INFEASIBLE 時指出是哪條限制衝突（conflict_rule_ids 目前為空）
