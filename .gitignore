@@ -3,3 +3,6 @@ artifacts/
 .env
 
 .venv/
+
+Risk_agent/
+mas-e2e-tests/
