@@ -1,10 +1,11 @@
-"""MCP 伺服器：把避險求解器包成工具 solve_hedge（stdio）。啟動：python mcp_server.py"""
+"""MCP 伺服器：把避險求解器包成工具 solve_hedge、revise_hedge（stdio）。啟動：python mcp_server.py"""
 import os
 import sys
 
 from mcp.server import MCPServer
 
 from strategy.__main__ import build_request
+from strategy.revise import RevisionRefused, revise
 
 mcp = MCPServer("optimization-solver")
 
@@ -17,6 +18,20 @@ def solve_hedge(policy_package: dict, data: dict, case_id: str, version: int = 1
     原因列在 proposal.conflict_rule_ids。這個工具不核准、也不執行交易。
     """
     return build_request(policy_package, data, case_id, version)
+
+
+@mcp.tool()
+def revise_hedge(policy_package: dict, previous_request: dict, review_result: dict) -> dict:
+    """Risk 退回（required_action=REOPTIMIZE）後，同案升版並收緊被打槍的限制重新求解。
+
+    review_result 是 Risk review-and-dispatch 的輸出（含 review）。資料過期、需人工審查
+    或已達重算上限時不產生新版，回 {"status": "REFUSED", ...}，請依 required_action 處理。
+    """
+    try:
+        return revise(policy_package, previous_request, review_result)
+    except RevisionRefused as exc:
+        return {"status": "REFUSED", "reason": str(exc), "required_action": exc.action,
+                "rules": exc.rules}
 
 
 def protect_stdout():
